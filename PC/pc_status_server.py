@@ -1,25 +1,38 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pc_status_server.py —— 电脑端：HTTP 暴露电池 + CPU/内存状态，供词典笔轮询。
-支持 Windows / macOS，零第三方依赖。
+pc_status_server.py —— 电脑端：HTTP 暴露状态与当前播放信息，供词典笔轮询。
+    /status      电池 + CPU/内存（原端点，保持不变）
+    /music       当前播放曲目信息
+    /music/cover 封面图片二进制（封面先落盘到 PC 临时目录再提供）
+
+支持 Windows / macOS；音乐读取零第三方依赖（nowplaying-api 仅可选回退）。
 
 用法（电脑上）:
     python pc_status_server.py
     python pc_status_server.py --port 8765
+    python pc_status_server.py --music-source none
 """
 
 import argparse
 import ctypes
 import ctypes.util
 import json
+import os
 import platform
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import music_source
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import music_source
 
 SYSTEM = platform.system()
 
@@ -353,6 +366,88 @@ def _sampler():
             _stats["mem_total_gb"] = mem.get("total_gb")
 
 
+def _empty_music():
+    return {
+        "playing": False, "state": "stoped", "title": None,
+        "artist": None, "album": None, "duration": None, "position": None,
+        "playback_rate": None, "source": "none", "app": None, "error": None,
+        "cover": {"available": False, "id": None, "mime": None,
+                  "width": None, "height": None, "bytes": 0},
+        "ts": 0.0,
+    }
+
+
+_music = _empty_music()
+_music_lock = threading.Lock()
+_cover_dir = None
+_cover_file = None
+_cover_id = None
+_music_config = {
+    "source": "auto",
+    "lx_url": music_source.LX_DEFAULT_URL,
+    "interval": 2.0,
+    "nowplaying_timeout": 30.0,
+}
+
+
+def _save_cover(cover):
+    """把封面写入 PC 临时目录；仅在封面内容变化时重写。"""
+    global _cover_file, _cover_id
+    if not cover.get("available") or not cover.get("data"):
+        return
+    cid = cover.get("id")
+    if cid and cid == _cover_id and _cover_file and os.path.exists(_cover_file):
+        return
+    try:
+        os.makedirs(_cover_dir, exist_ok=True)
+        ext = ".png" if cover.get("mime") == "image/png" else ".jpg"
+        target = os.path.join(_cover_dir, "cover" + ext)
+        tmp = target + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(cover["data"])
+        os.replace(tmp, target)
+        for other in (".jpg", ".png"):
+            if other != ext:
+                try:
+                    os.remove(os.path.join(_cover_dir, "cover" + other))
+                except OSError:
+                    pass
+        _cover_file, _cover_id = target, cid
+    except Exception as e:
+        print(f"[music] 封面保存失败: {e}", file=sys.stderr)
+
+
+def _music_sampler():
+    while True:
+        time.sleep(_music_config["interval"])
+        try:
+            m = music_source.read_music(
+                source=_music_config["source"],
+                lx_url=_music_config["lx_url"],
+                timeout=2.0,
+                nowplaying_timeout=_music_config["nowplaying_timeout"])
+            m["ts"] = time.time()
+            _save_cover(m.get("cover") or {})
+            with _music_lock:
+                _music.clear()
+                _music.update(m)
+        except Exception as e:
+            with _music_lock:
+                _music["error"] = f"{type(e).__name__}: {e}"
+                _music["ts"] = time.time()
+
+
+def music_payload():
+    with _music_lock:
+        m = dict(_music)
+    cover = dict(m.get("cover") or {})
+    cover.pop("data", None)  # 二进制走 /music/cover，不塞进 JSON
+    if cover.get("available"):
+        cover["url"] = "/music/cover"
+    m["cover"] = cover
+    return m
+
+
 def payload():
     data = get_battery()
     with _stats_lock:
@@ -362,11 +457,8 @@ def payload():
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path.split("?", 1)[0] != "/status":
-            self.send_error(404)
-            return
-        body = json.dumps(payload(), ensure_ascii=False).encode("utf-8")
+    def _send_json(self, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -374,21 +466,77 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_cover(self):
+        path = _cover_file
+        if not path or not os.path.exists(path):
+            self.send_error(404)
+            return
+        try:
+            with open(path, "rb") as f:
+                body = f.read()
+        except OSError:
+            self.send_error(404)
+            return
+        mime = "image/png" if path.endswith(".png") else "image/jpeg"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/status":
+            self._send_json(payload())
+        elif path == "/music":
+            self._send_json(music_payload())
+        elif path == "/music/cover":
+            self._send_cover()
+        else:
+            self.send_error(404)
+
     def log_message(self, fmt, *args):
         pass
 
 
 def main():
+    global _cover_dir, _music_config
+
     ap = argparse.ArgumentParser(
-        description="HTTP 暴露电池 + CPU/内存状态（Windows / macOS）")
+        description="HTTP 暴露电池/CPU/内存与当前播放信息（Windows / macOS）")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--music-source", choices=("auto", "lx", "nowplaying", "none"),
+                    default="auto", help="音乐来源，默认 auto（LX Music 优先）")
+    ap.add_argument("--lx-url", default=music_source.LX_DEFAULT_URL,
+                    help=f"LX Music 开放 API 地址（默认 {music_source.LX_DEFAULT_URL}）")
+    ap.add_argument("--music-interval", type=float, default=2.0,
+                    help="音乐轮询间隔秒数（默认: 2.0）")
+    ap.add_argument("--music-timeout", type=float, default=30.0,
+                    help="nowplaying-api 回退读取超时（默认: 30.0）")
+    ap.add_argument("--cover-dir", default=None,
+                    help="封面临时目录（默认: 系统临时目录/pen2pc_music）")
     args = ap.parse_args()
 
+    _cover_dir = args.cover_dir or os.path.join(tempfile.gettempdir(), "pen2pc_music")
+    _music_config = {
+        "source": args.music_source,
+        "lx_url": args.lx_url,
+        "interval": max(0.5, args.music_interval),
+        "nowplaying_timeout": args.music_timeout,
+    }
+
     threading.Thread(target=_sampler, daemon=True).start()
+    if args.music_source != "none":
+        threading.Thread(target=_music_sampler, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[pc_status_server] {SYSTEM} "
           f"http://{args.host}:{args.port}/status", file=sys.stderr)
+    print(f"  音乐: http://{args.host}:{args.port}/music "
+          f"(source={args.music_source})", file=sys.stderr)
+    print(f"  封面: http://{args.host}:{args.port}/music/cover "
+          f"-> {_cover_dir}", file=sys.stderr)
     print(f"  词典笔: --url http://<本机局域网IP>:{args.port}/status",
           file=sys.stderr)
     try:

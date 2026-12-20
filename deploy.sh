@@ -1,9 +1,10 @@
 #!/bin/sh
-# 词典笔端部署脚本：解压 pen2pc_pen.tar.gz 到脚本所在目录并启动状态面板
+# 词典笔端部署脚本：解压 pen2pc_pen.tar.gz 到脚本所在目录并启动状态/音乐面板
 # 用法：
 #   sh deploy.sh [--no-start] [--url URL] [--python PATH] [其他参数...]
 # 示例：
 #   sh deploy.sh --url http://192.168.1.23:8765/status --fps 10
+#   sh deploy.sh --url http://192.168.1.23:8765/status --music-interval 2
 set -e
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -29,7 +30,10 @@ usage() {
   --app-dir DIR     安装目录（默认: 脚本所在目录）
   --                 后续参数全部透传给 pc_status_dash.py
   --help            显示本帮助
-说明: 部署选项需写在应用参数之前；其余参数原样传给 pc_status_dash.py，如 --fps 10 --flip none
+说明: 部署选项需写在应用参数之前；其余参数原样传给 pc_status_dash.py，
+      如 --fps 10 --flip none --brightness 50% --brightness keep --keepawake-interval 5
+      音乐面板：默认由 --url 推导 /music 端点，可用 --music-url 指定，
+      --no-music 禁用；放音乐时显示曲目+封面，否则显示电池/CPU/内存。
 EOF
 }
 
