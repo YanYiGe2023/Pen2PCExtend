@@ -7,8 +7,10 @@
 ## 功能概览
 
 - **状态面板**：电池百分比与充电状态、CPU 使用率、内存占用（含已用 / 总量）。
-- **音乐面板**：封面、标题 / 歌手 / 专辑与播放进度；播放中自动切换，停止后回退到状态面板。
-- **音乐来源**：`LX Music` 开放 API 优先，可选 `nowplaying-api` 作为 macOS 回退。
+- **音乐面板**：封面、标题 / 歌手 / 专辑与播放进度；播放或暂停时显示，停止后回退到状态面板。
+- **触摸操作**：音乐面板底部提供「上曲 / 暂停·播放 / 下曲 / 音- / 音+」五个按钮，点击后异步调用电脑端 `/control`，按钮高亮并显示 `OK` / `ERR` 反馈。
+- **播放控制**：HTTP `/control` 接口支持音量加减 / 设值 / 静音、播放 / 暂停、上下曲、进度跳转；默认优先控制 LX Music，不可用时回退系统媒体中心与系统音量。
+- **音乐来源**：默认 `auto`（LX Music 开放 API 优先，封面取 `picUrl` 更可靠；不可用时回退 macOS `nowplaying-api`）。
 - **防熄屏**：周期性刷新屏幕、设置背光，并阻止原厂深度休眠。
 - **字体可替换**：把 `ttf/otf/ttc` 放进 `Pen/fonts/` 即被自动使用，无需改代码。
 
@@ -32,7 +34,7 @@
 
 | 端 | 系统 | Python | 依赖 |
 | --- | --- | --- | --- |
-| 电脑端 | Windows / macOS | Python 3 | 无（标准库）；音乐回退路径可选 `nowplaying-api` |
+| 电脑端 | Windows / macOS | Python 3 | 标准库；默认需开启 LX Music 开放 API（封面可靠），macOS 回退需 `nowplaying-api`；封面缩放可选 Pillow |
 | 词典笔端 | 作业帮词典笔 S2 / S2 Pro（Linux，设备自带 `/opt/bin/python3`） | Python 3 | Pillow |
 
 两端需位于同一局域网；词典笔端需可访问电脑的 `8765` 端口。
@@ -99,13 +101,49 @@ sh deploy.sh help                                            # 完整帮助
 | --- | --- | --- |
 | `--host` | `0.0.0.0` | 监听地址 |
 | `--port` | `8765` | 监听端口 |
-| `--music-source` | `auto` | `auto` / `lx` / `nowplaying` / `none` |
+| `--music-source` | `auto` | `auto`（默认，LX Music 优先、回退 nowplaying）/ `lx` / `nowplaying` / `none` |
 | `--lx-url` | `http://127.0.0.1:23330` | LX Music 开放 API 地址 |
 | `--music-interval` | `2.0` | 音乐轮询间隔（秒） |
 | `--music-timeout` | `30.0` | `nowplaying-api` 回退读取超时（秒） |
 | `--cover-dir` | 系统临时目录 `/pen2pc_music` | 封面临时目录 |
+| `--no-control` | 关闭 | 禁用 `/control` 播放控制接口 |
+| `--control-token` | 无 | 设置后调用 `/control` 需带 `token` 参数或 `X-Control-Token` 请求头 |
+| `--control-timeout` | `2.0` | 控制后端超时秒数 |
 
-> 音乐来源需在 LX Music「设置 → 网络与开放 API」中启用（默认关闭）。
+> 默认需在 LX Music「设置 → 网络与开放 API」中启用（默认关闭），这样封面取 `picUrl` 才稳定；LX 未开启时 `auto` 会自动回退到 macOS 的 `nowplaying-api`（`pip install nowplaying-api`）。若只想控制系统播放器（如 Apple Music），可传 `--music-source nowplaying` 和 `/control` 的 `target=system`。
+
+### 播放控制接口 `/control`
+
+支持 `POST`（JSON 或表单，也可把参数放在 URL query）与 `GET`（参数放 query）；不带 `action` 的 `GET /control` 返回支持的动作列表与当前音量。
+
+```bash
+curl -X POST http://192.168.0.116:8765/control \
+  -H 'Content-Type: application/json' \
+  -d '{"action": "volume_up", "step": 5}'
+
+curl -X POST 'http://192.168.0.116:8765/control?action=next'
+curl 'http://192.168.0.116:8765/control?action=toggle'
+```
+
+常用 `action`（均支持别名，如 `play_pause`、`vol_up`、`skip_next`）：
+
+| 动作 | 说明 | 附加参数 |
+| --- | --- | --- |
+| `volume_up` / `volume_down` | 音量加减 | `step`（1–100，默认 5） |
+| `set_volume` | 设置音量 | `volume`（0–100，必填） |
+| `mute` / `unmute` / `toggle_mute` | 静音控制 | — |
+| `play` / `pause` / `toggle` | 播放 / 暂停 / 切换 | — |
+| `next` / `prev` | 上一曲 / 下一曲 | — |
+| `seek` | 跳转进度（秒） | `offset`（必填）、`delta=true` 表示相对当前进度 |
+
+`target` 默认 `auto`：优先 LX Music 开放 API（曲目/封面/控制同源），不可用时回退系统输出音量与系统媒体中心（macOS `nowplaying-api`）。显式传 `system` 只走系统音量与系统播放器（如 Apple Music），传 `player` 仅走 LX Music。返回示例：
+
+```json
+{"ok": true, "action": "volume_up", "backend": "macos-applescript",
+ "detail": "系统音量 30 -> 35%", "volume": {...}, "music": {...}}
+```
+
+>  LAN 内任何设备都能调用该接口，介意的话启动时加 `--control-token <令牌>`。
 
 ### 词典笔端 `pc_status_dash.py`
 
@@ -115,6 +153,10 @@ sh deploy.sh help                                            # 完整帮助
 | `--music-url` | 由 `--url` 推导为 `/music` | 音乐接口地址 |
 | `--music-interval` | `2.0` | 音乐轮询间隔（秒） |
 | `--no-music` | 关闭 | 禁用音乐面板，只显示三栏状态 |
+| `--control-url` | 由 `--url` 推导为 `/control` | 播放控制端点地址 |
+| `--control-token` | 无 | 对应电脑端 `--control-token` |
+| `--touch-device` | 自动查找 `axs_ts` | 指定触摸输入设备，如 `/dev/input/event2` |
+| `--no-control` | 关闭 | 禁用触摸按钮与触摸监听 |
 | `--interval` | `2.0` | 状态轮询间隔（秒） |
 | `--fps` | `10.0` | 渲染帧率上限 |
 | `--flip` | `h` | 屏幕方向：`none` / `h` / `v` / `hv` |
@@ -136,6 +178,19 @@ sh deploy.sh --url http://192.168.0.116:8765/status --fps 10 --brightness 50% --
 | `keep` / `none` / `off` | 完全不写亮度节点 |
 | 整数（如 `120`） | 直接写原始值，自动 clamp 到上限 |
 | 百分比（如 `50%`） | 按 `max_brightness` 的比例写入 |
+
+### 触摸操作
+
+词典笔端通过只读 `/dev/input/eventN`（自动查找 `axs_ts`，无需 evdev）接收触摸，在音乐面板底部显示五个按钮：
+
+```
+上曲  |  暂停 / 播放  |  下曲  |  音-  |  音+
+```
+
+- 默认 `--flip h` 下触摸坐标与 560×170 逻辑画面 1:1 对应；按下即触发一次点击，拖动不会重复触发。
+- 点击后由后台线程异步 `POST /control`（音量步进 5），对应按钮高亮约 1.5 秒，右下角显示 `OK` 或 `ERR`，不阻塞画面刷新。
+- 暂停时仍保留音乐面板（按钮变为「播放」），方便直接继续；完全停止后回退三栏状态面板。
+- 电脑端需启用 `/control`（默认开启；若设置了 `--control-token`，词典笔端需同步传 `--control-token`）；`--no-control` 可关闭触摸 UI 与监听。
 
 ---
 

@@ -23,19 +23,28 @@ flowchart LR
     subgraph PC["电脑端（Windows / macOS）"]
         S["pc_status_server.py<br/>HTTP 服务 :8765"]
         M["music_source.py<br/>读取当前播放 + 封面"]
+        C["control_source.py<br/>音量与播放控制"]
         S --> M
+        S --> C
+        C --> M
     end
     subgraph PEN["词典笔端（Linux）"]
         PS["status.Poller<br/>轮询 /status"]
         PM["music.MusicPoller<br/>轮询 /music + /music/cover"]
-        UI["dashboard / music_dash<br/>Pillow 渲染"]
+        TC["touch.TouchReader<br/>只读 /dev/input/eventN"]
+        CT["control.Controller<br/>异步 POST /control"]
+        UI["dashboard / music_dash<br/>Pillow 渲染 + 触摸按钮"]
         FB["fbdev.FB<br/>mmap → /dev/fb0"]
         PS --> UI
         PM --> UI
+        TC --> UI
+        UI --> CT
         UI --> FB
     end
     S -- "/status" --> PS
     S -- "/music" --> PM
+    CT -- "/control" --> S
+    C -. 控制后端 .-> S
     M -. 封面落盘 .-> S
 ```
 
@@ -56,8 +65,9 @@ Pen2PCExtend/
 ├── pack.sh                    # Mac 端打包脚本：只打包词典笔端
 ├── deploy.sh                  # 词典笔端部署脚本：解压 + 启动
 ├── PC/                        # 电脑端
-│   ├── pc_status_server.py    # 主服务：/status、/music、/music/cover、/pen/config
-│   ├── music_source.py        # 音乐读取逻辑（LX Music / nowplaying-api）
+│   ├── pc_status_server.py    # 主服务：/status、/music、/music/cover、/pen/config、/control
+│   ├── music_source.py        # 音乐读取（默认 LX Music 优先；nowplaying-api 回退）
+│   ├── control_source.py      # 默认系统媒体控制，LX Music 仅显式启用
 │   └── mac_now_playing_test.py# 独立测试脚本，不接入主服务
 └── Pen/                       # 词典笔端
     ├── pc_status_dash.py      # 启动入口
@@ -72,7 +82,9 @@ Pen2PCExtend/
         ├── dashboard.py       # 三栏状态面板渲染
         ├── status.py          # /status 后台轮询
         ├── music.py           # /music 与封面后台轮询、封面内存缓存
-        └── music_dash.py      # 音乐面板渲染
+        ├── music_dash.py      # 音乐面板渲染 + 触摸按钮布局/命中
+        ├── touch.py           # 触摸屏事件读取（只读 /dev/input/eventN）
+        └── control.py         # /control 异步 POST 客户端
 ```
 
 ---
@@ -122,14 +134,36 @@ Pen 上报自身配置，目前支持封面实际显示分辨率：
 
 `POST` 返回 `{"ok": true, "cover_size": 126}`，`GET` 返回当前配置 `{"cover_size": 126}`（未上报时为 `null`）。配置变化或封面变化时 PC 自动重建缩放版；传 `{"cover_size": null}` 可恢复下发原图。
 
+### `GET /control` / `POST /control`
+
+执行音量与播放控制。`POST` 支持 JSON body、`application/x-www-form-urlencoded` body 或纯 URL query；`GET` 从 query 取参数。无 `action` 的 `GET` 返回 `actions`、`aliases`、`targets` 与当前 `volume`。
+
+| 参数 | 说明 |
+| --- | --- |
+| `action` | 必填，见 `control_source.ACTIONS` / `ACTION_ALIASES`：`volume_up`、`volume_down`、`set_volume`、`mute`、`unmute`、`toggle_mute`、`play`、`pause`、`toggle`、`next`、`prev`、`seek` |
+| `step` | 音量步进 1–100，默认 5 |
+| `volume` | `set_volume` 的目标音量 0–100 |
+| `mute` | 音量动作时顺带设置静音（布尔） |
+| `offset` / `delta` | `seek` 的目标秒数；`delta=true` 时按当前进度相对跳转 |
+| `target` | `auto`（默认，LX Music 优先、回退系统）/ `system`（仅系统媒体中心 + 系统音量）/ `player`（仅 LX Music） |
+| `token` | 启用 `--control-token` 时校验，也可放 `X-Control-Token` 头 |
+
+成功返回 `{"ok": true, "action", "backend", "detail", "volume", "music"}`，失败返回 `502` 并附错误详情；参数非法返回 `400`，令牌无效返回 `401`，禁用返回 `403`。控制成功后会立即刷新一次音乐快照（`_refresh_music_once`），无需等下一个轮询周期。
+
+后端优先级（`control_source.apply`，默认 `target=auto`）：
+
+- **音量（默认 `auto`）**：先改系统输出音量（macOS `osascript set volume`，Windows `SendKeys` 媒体键步进），失败再读 `/status?filter=status,volume,mute` 并下发 LX Music `/volume`、`/mute`；`target=player` 仅走 LX 播放器音量，`target=system` 仅走系统音量。
+- **播放 / 暂停 / 上下曲（默认 `auto`）**：优先 LX Music 开放 API（`/play`、`/pause`、`/skip-next`、`/skip-prev`），`toggle` 先读 `/status` 判断状态；LX 不可用时回退 macOS `nowplaying-api` 的 `send_command`（MediaRemote，ctypes 直调、无 Swift 预热，支持 `play`/`pause`/`togglePlayPause`/`next`/`previous`，可绕开 AppleScript 自动化授权限制），再试 Music / Spotify AppleScript 或 Windows PowerShell 媒体键。`target=player` 仅走 LX Music，`target=system` 仅走系统媒体控制。
+- **进度跳转（默认 `auto`）**：优先 LX `/seek`，不可用时用 `nowplaying-api.seek`；`delta=true` 需先读取当前进度（LX `/status` 或 `nowplaying-api.get_info`）。
+
 ---
 
 ## 音乐来源实现
 
-统一入口是 `music_source.read_music(source=...)`，两个使用方（`pc_status_server.py` 与 `mac_now_playing_test.py`）复用同一份逻辑：
+统一入口是 `music_source.read_music(source=...)`，两个使用方（`pc_status_server.py` 与 `mac_now_playing_test.py`）复用同一份逻辑。默认 `auto`（LX Music 优先，封面稳定）：
 
-- **`auto` / `lx`**：请求 LX Music 开放 API `http://127.0.0.1:23330/status?filter=...`，封面取 `picUrl`（实测可靠）。服务不可用时，`auto` 自动回退到 `nowplaying-api`，`lx` 则返回错误。
-- **`nowplaying-api`**：仅 macOS，需安装 `nowplaying-api`。首次读取约 22 秒（Swift 预热），之后约 1.4 秒；其 `artworkData` 实测常为空，因此封面仍以 LX Music 为准。
+- **`auto`（默认） / `lx`**：请求 LX Music 开放 API `http://127.0.0.1:23330/status?filter=...`，封面取 `picUrl`（实测稳定，而 macOS 媒体中心的 `artworkData` 对部分曲目为空）。服务不可用时 `auto` 回退到 `nowplaying-api`，`lx` 返回错误。LX 开放 API 同时提供 `volume`/`mute`，与 `/control` 默认目标一致。
+- **`nowplaying`（可选）**：仅调用 `nowplaying-api.get_info()`，一次拿到标题 / 歌手 / 专辑 / 时长 / 进度 / 播放速率 / 封面（`artworkData`，部分曲目可用、部分为空）。首次读取约 22 秒（Swift 预热），之后约 1.4–1.6 秒；`pc_status_server.py` 用 `_music_read_lock` 串行化读取，避免 Swift 子进程重叠堆积。该库不提供音量接口，音量由 AppleScript 系统音量负责。
 - **`none`**：不读取音乐。
 
 封面下载按 URL 缓存（最多 4 张），避免每次轮询重复下载同一张图。
@@ -146,6 +180,17 @@ Pen 上报自身配置，目前支持封面实际显示分辨率：
 - **字体**：`imaging.find_font_files()` 递归搜索 `Pen/fonts/` 与应用根目录，优先使用本地字体，其次系统候选字体，最后回退 Pillow 默认字体；选中字体只打印一次到 stderr。
 - **渲染缓存**：中文字体的 FreeType 布局开销大，`music_dash._fit_text()` 缓存字符/字符串宽度避免逐字重复测量，`_scroll_strip()` 预渲染滚动标题条；`render()` 按所有显示内容（曲目、封面、进度条像素宽、时间、底部显示字符、滚动偏移）做键缓存整帧（最多 4 帧），绝大多数帧直接命中，仅在内容真正变化时重绘。
 - **截屏工具**：`fbshot.py` 用 65536 项查找表把小端 RGB565 解码为 RGB，取双缓冲中的第一帧，默认存到 `/data/screenshots/`。
+
+---
+
+## 触摸控制 UI
+
+参考 `PenTouchDemo/touch_demo.py` 与 `touch_reader.py` 在 axs15231 / axs_ts 上的实测结论，词典笔端加入了可点击的播放控制条：
+
+- **输入读取**（`touch.py`）：从 `/proc/bus/input/devices` 按设备名评分找出 `axs_ts` 对应的 `/dev/input/eventN`，以 `O_RDONLY | O_NONBLOCK` 只读打开；arm32 的 `struct input_event` 为 16 字节 `<IIHHi`。主循环用 `select` 轮询（与帧率同频，无独立读设备线程），解析 `ABS_MT_POSITION_X(53)` / `Y(54)`，以 `BTN_TOUCH(330)` 与 `ABS_MT_TRACKING_ID(57)` 判定按下/抬起；每次按下只在 `EV_SYNC` 时产出一次 click，拖动不会重复触发。若设备节点打不开，只打印警告并继续显示面板。
+- **坐标与布局**（`music_dash.py`）：默认 `--flip h` 时触摸坐标与逻辑横屏 560×170 为 1:1。按钮条位于 `x=146..546, y=106..132`，5 个按钮宽 76、间距 5，对应 `prev` / `toggle` / `next` / `volume_down` / `volume_up`（音量 `step=5`）；`toggle` 在播放中显示「暂停」、暂停时显示「播放」。主面板内容上移以腾出按钮条，底部 BAT/CPU/MEM 系统条保持不变。
+- **指令发送**（`control.py`）：`Controller` 用单后台工作线程 + 有界队列（最多 8 条，满时丢弃最旧）串行 `POST /control`，不阻塞渲染；URL 由 `--url` 推导为 `/control`，可用 `--control-url` / `--control-token` 覆盖。点击后按钮高亮约 1.5 秒，系统条右下角显示 `OK` / `ERR` / `…`，帧缓存键包含高亮动作与反馈文本，状态变化才重绘。
+- **面板切换**：有曲目且状态为 `playing` 或 `paused` 时显示带按钮的音乐面板（暂停时可直接点「播放」继续），`stoped` 或无曲目时仍回退三栏状态面板；`--no-control` 可同时关闭触摸监听与按钮。
 
 ---
 

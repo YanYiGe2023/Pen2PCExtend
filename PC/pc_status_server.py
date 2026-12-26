@@ -6,9 +6,11 @@ pc_status_server.py —— 电脑端：HTTP 暴露状态与当前播放信息，
     /music       当前播放曲目信息
     /music/cover 封面图片二进制（按 Pen 上报的分辨率点对点缩放后提供）
     /pen/config  GET 查询 / POST 上报 Pen 配置（如封面实际显示分辨率）
+    /control     GET/POST 播放控制（音量加减、播放/暂停、上下曲等）
 
-支持 Windows / macOS；音乐读取零第三方依赖（nowplaying-api 仅可选回退）。
-封面缩放需要 Pillow（可选；缺失时仍返回原始高清封面）。
+支持 Windows / macOS；默认走 LX Music 开放 API 读取曲目与封面并控制播放
+（不可用时回退 nowplaying-api / 系统媒体中心）。封面缩放需要 Pillow（可选；
+缺失时仍返回原始高清封面）。
 
 用法（电脑上）:
     python pc_status_server.py
@@ -28,13 +30,16 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
     import music_source
+    import control_source
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import music_source
+    import control_source
 
 try:
     from PIL import Image
@@ -377,7 +382,8 @@ def _empty_music():
     return {
         "playing": False, "state": "stoped", "title": None,
         "artist": None, "album": None, "duration": None, "position": None,
-        "playback_rate": None, "source": "none", "app": None, "error": None,
+        "playback_rate": None, "volume": None, "mute": None,
+        "source": "none", "app": None, "error": None,
         "cover": {"available": False, "id": None, "mime": None,
                   "width": None, "height": None, "bytes": 0},
         "ts": 0.0,
@@ -386,6 +392,7 @@ def _empty_music():
 
 _music = _empty_music()
 _music_lock = threading.Lock()
+_music_read_lock = threading.Lock()  # 串行化读取，避免 Swift 子进程重叠堆积
 _cover_dir = None
 _cover_file = None
 _cover_id = None
@@ -399,6 +406,11 @@ _music_config = {
     "lx_url": music_source.LX_DEFAULT_URL,
     "interval": 2.0,
     "nowplaying_timeout": 30.0,
+}
+_control_config = {
+    "enabled": True,
+    "token": None,
+    "timeout": 2.0,
 }
 
 
@@ -508,21 +520,119 @@ def update_pen_config(data):
 def _music_sampler():
     while True:
         time.sleep(_music_config["interval"])
-        try:
-            m = music_source.read_music(
-                source=_music_config["source"],
-                lx_url=_music_config["lx_url"],
-                timeout=2.0,
-                nowplaying_timeout=_music_config["nowplaying_timeout"])
-            m["ts"] = time.time()
-            _save_cover(m.get("cover") or {})
-            with _music_lock:
-                _music.clear()
-                _music.update(m)
-        except Exception as e:
-            with _music_lock:
-                _music["error"] = f"{type(e).__name__}: {e}"
-                _music["ts"] = time.time()
+        with _music_read_lock:
+            try:
+                m = music_source.read_music(
+                    source=_music_config["source"],
+                    lx_url=_music_config["lx_url"],
+                    timeout=2.0,
+                    nowplaying_timeout=_music_config["nowplaying_timeout"])
+                m["ts"] = time.time()
+                _save_cover(m.get("cover") or {})
+                with _music_lock:
+                    _music.clear()
+                    _music.update(m)
+            except Exception as e:
+                with _music_lock:
+                    _music["error"] = f"{type(e).__name__}: {e}"
+                    _music["ts"] = time.time()
+
+
+def _refresh_music_once():
+    """控制指令生效后立即刷新一次音乐快照；若已有读取在进行则跳过，避免阻塞控制响应。"""
+    if not _music_read_lock.acquire(blocking=False):
+        return
+    try:
+        m = music_source.read_music(
+            source=_music_config["source"],
+            lx_url=_music_config["lx_url"],
+            timeout=1.5,
+            nowplaying_timeout=min(_music_config["nowplaying_timeout"], 5.0))
+        m["ts"] = time.time()
+        _save_cover(m.get("cover") or {})
+        with _music_lock:
+            _music.clear()
+            _music.update(m)
+    except Exception as e:
+        with _music_lock:
+            _music["error"] = f"{type(e).__name__}: {e}"
+            _music["ts"] = time.time()
+    finally:
+        _music_read_lock.release()
+
+
+def _as_bool(value, default=None):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"invalid boolean: {value}")
+
+
+def _as_float(value, default=None):
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
+def _control_result(params, query, token_header=None):
+    """解析并执行一次控制请求，返回 (http_status, response_dict)。"""
+    if not _control_config["enabled"]:
+        return 403, {"ok": False, "error": "control endpoint disabled (--no-control)"}
+    token = _control_config["token"]
+    if token:
+        given = params.get("token") or query.get("token") or token_header
+        if given != token:
+            return 401, {"ok": False, "error": "invalid control token"}
+
+    action = params.get("action")
+    canonical = control_source.canonical_action(action)
+    if canonical is None:
+        return 400, {"ok": False, "error": f"unsupported or missing action: {action}"}
+
+    try:
+        step = _as_float(params.get("step"), 5.0)
+        volume = _as_float(params.get("volume"))
+        offset = _as_float(params.get("offset"))
+        delta = _as_bool(params.get("delta"), False)
+        mute = None if params.get("mute") is None else _as_bool(params.get("mute"))
+    except (TypeError, ValueError) as e:
+        return 400, {"ok": False, "error": f"invalid parameter: {e}"}
+
+    if step is not None and not 1 <= step <= 100:
+        return 400, {"ok": False, "error": "step must be between 1 and 100"}
+    if volume is not None and not 0 <= volume <= 100:
+        return 400, {"ok": False, "error": "volume must be between 0 and 100"}
+    if canonical == "set_volume" and volume is None:
+        return 400, {"ok": False, "error": "set_volume requires volume (0-100)"}
+    if canonical == "seek" and offset is None:
+        return 400, {"ok": False, "error": "seek requires offset (seconds)"}
+
+    target = params.get("target") or "auto"
+    lx_url = _music_config["lx_url"]
+    ok, backend, detail = control_source.apply(
+        canonical, step=step, volume=volume, mute=mute, offset=offset,
+        delta=delta, target=target,
+        lx_url=lx_url, timeout=_control_config["timeout"])
+    if ok:
+        _refresh_music_once()
+
+    with _music_lock:
+        snap = {k: _music.get(k) for k in ("playing", "state", "title", "artist",
+                                           "duration", "position", "volume", "mute")}
+    vol = control_source.get_volume(
+        target=target, lx_url=lx_url,
+        timeout=_control_config["timeout"])
+    res = {
+        "ok": ok, "action": canonical, "backend": backend, "detail": detail,
+        "volume": vol, "music": snap,
+    }
+    return (200 if ok else 502), res
 
 
 def _active_cover():
@@ -569,9 +679,9 @@ def payload():
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send_json(self, obj):
+    def _send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -597,8 +707,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_body_params(self):
+        """解析 POST 参数：支持 JSON、表单编码与空 body（参数走 URL query）。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as e:
+            raise ValueError(f"invalid Content-Length: {e}")
+        raw = self.rfile.read(min(max(length, 0), 4096)).decode("utf-8", "replace").strip()
+        if not raw:
+            return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype == "application/x-www-form-urlencoded" or (
+                not ctype and "=" in raw and not raw.startswith("{")):
+            return dict(urllib.parse.parse_qsl(raw, keep_blank_values=True))
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("expected JSON object")
+        return data
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        raw_path, _, raw_query = self.path.partition("?")
+        path = raw_path
+        query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
         if path == "/status":
             self._send_json(payload())
         elif path == "/music":
@@ -608,39 +738,71 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/pen/config":
             with _pen_config_lock:
                 self._send_json(dict(_pen_config))
+        elif path == "/control":
+            if not _control_config["enabled"]:
+                self._send_json({"ok": False, "error": "control disabled"}, 403)
+                return
+            token = _control_config["token"]
+            if token and (query.get("token") or self.headers.get("X-Control-Token")) != token:
+                self._send_json({"ok": False, "error": "invalid control token"}, 401)
+                return
+            if "action" not in query:
+                self._send_json({
+                    "ok": True,
+                    "actions": list(control_source.ACTIONS),
+                    "aliases": control_source.ACTION_ALIASES,
+                    "targets": ["auto", "system", "player"],
+                    "volume": control_source.get_volume(
+                        target="auto", lx_url=_music_config["lx_url"],
+                        timeout=_control_config["timeout"]),
+                })
+                return
+            status, res = _control_result(
+                query, query, self.headers.get("X-Control-Token"))
+            self._send_json(res, status)
         else:
             self.send_error(404)
 
     def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        if path != "/pen/config":
-            self.send_error(404)
-            return
+        raw_path, _, raw_query = self.path.partition("?")
+        path = raw_path
+        query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            data = json.loads(self.rfile.read(min(length, 4096)).decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("expected JSON object")
+            body = self._read_body_params()
         except Exception as e:
-            self.send_error(400, f"invalid config: {e}")
+            self.send_error(400, f"invalid request body: {e}")
             return
-        snap = update_pen_config(data)
-        print(f"[pen] 收到 Pen 配置: {snap}", file=sys.stderr)
-        self._send_json({"ok": True, **snap})
+        params = dict(query)
+        params.update(body)
+        if path == "/pen/config":
+            snap = update_pen_config(params)
+            print(f"[pen] 收到 Pen 配置: {snap}", file=sys.stderr)
+            self._send_json({"ok": True, **snap})
+        elif path == "/control":
+            status, res = _control_result(
+                params, query, self.headers.get("X-Control-Token"))
+            if res.get("action"):
+                print(f"[control] {res['action']} -> ok={res['ok']} "
+                      f"backend={res['backend']} detail={res['detail']}",
+                      file=sys.stderr)
+            self._send_json(res, status)
+        else:
+            self.send_error(404)
 
     def log_message(self, fmt, *args):
         pass
 
 
 def main():
-    global _cover_dir, _music_config
+    global _cover_dir, _music_config, _control_config
 
     ap = argparse.ArgumentParser(
         description="HTTP 暴露电池/CPU/内存与当前播放信息（Windows / macOS）")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--music-source", choices=("auto", "lx", "nowplaying", "none"),
-                    default="auto", help="音乐来源，默认 auto（LX Music 优先）")
+                    default="auto",
+                    help="音乐来源，默认 auto（LX Music 优先，不可用时回退 nowplaying-api）")
     ap.add_argument("--lx-url", default=music_source.LX_DEFAULT_URL,
                     help=f"LX Music 开放 API 地址（默认 {music_source.LX_DEFAULT_URL}）")
     ap.add_argument("--music-interval", type=float, default=2.0,
@@ -649,6 +811,12 @@ def main():
                     help="nowplaying-api 回退读取超时（默认: 30.0）")
     ap.add_argument("--cover-dir", default=None,
                     help="封面临时目录（默认: 系统临时目录/pen2pc_music）")
+    ap.add_argument("--no-control", action="store_true",
+                    help="禁用 /control 播放控制接口")
+    ap.add_argument("--control-token", default=None,
+                    help="/control 访问令牌（设置后需带 token 参数或 X-Control-Token 头）")
+    ap.add_argument("--control-timeout", type=float, default=2.0,
+                    help="控制后端超时秒数（默认: 2.0）")
     args = ap.parse_args()
 
     _cover_dir = args.cover_dir or os.path.join(tempfile.gettempdir(), "pen2pc_music")
@@ -657,6 +825,11 @@ def main():
         "lx_url": args.lx_url,
         "interval": max(0.5, args.music_interval),
         "nowplaying_timeout": args.music_timeout,
+    }
+    _control_config = {
+        "enabled": not args.no_control,
+        "token": args.control_token,
+        "timeout": max(0.5, args.control_timeout),
     }
 
     threading.Thread(target=_sampler, daemon=True).start()
@@ -671,6 +844,10 @@ def main():
           f"-> {_cover_dir} (Pillow: {'OK' if Image else '缺失，下发原图'})",
           file=sys.stderr)
     print(f"  Pen 配置: POST/GET http://{args.host}:{args.port}/pen/config",
+          file=sys.stderr)
+    print(f"  播放控制: POST/GET http://{args.host}:{args.port}/control "
+          f"({'已启用' if _control_config['enabled'] else '已禁用'}"
+          f"{'，需 token' if _control_config['token'] else ''})",
           file=sys.stderr)
     print(f"  词典笔: --url http://<本机局域网IP>:{args.port}/status",
           file=sys.stderr)

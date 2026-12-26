@@ -16,6 +16,49 @@ TEXT_X = 146
 STRIP_Y = 138
 BG = (8, 8, 12)
 
+# 触摸控制按钮条（逻辑横屏 560x170，与 axs_ts 触摸坐标 1:1）
+BUTTON_Y0, BUTTON_Y1 = 106, 132
+BUTTON_X0, BUTTON_W, BUTTON_GAP = TEXT_X, 76, 5
+BUTTON_STEP = 5
+BUTTONS = (
+    ("prev", "上曲"),
+    ("toggle", "暂停"),
+    ("next", "下曲"),
+    ("volume_down", "音-"),
+    ("volume_up", "音+"),
+)
+FEEDBACK_TTL = 1.5
+
+
+def hit_button(x, y):
+    """触摸坐标命中按钮时返回 (action, params)，否则返回 None。"""
+    if x is None or y is None or not (BUTTON_Y0 <= y <= BUTTON_Y1):
+        return None
+    for i, (action, _) in enumerate(BUTTONS):
+        x0 = BUTTON_X0 + i * (BUTTON_W + BUTTON_GAP)
+        if x0 <= x < x0 + BUTTON_W:
+            if action in ("volume_up", "volume_down"):
+                return action, {"step": BUTTON_STEP}
+            return action, {}
+    return None
+
+
+def _draw_buttons(d, playing, active, fonts):
+    font = fonts.get("music_small") or fonts["small"]
+    for i, (action, label) in enumerate(BUTTONS):
+        x0 = BUTTON_X0 + i * (BUTTON_W + BUTTON_GAP)
+        x1 = x0 + BUTTON_W
+        if action == "toggle":
+            label = "暂停" if playing else "播放"
+        on = action == active
+        fill = (32, 92, 130) if on else (22, 26, 36)
+        outline = (90, 210, 255) if on else (58, 66, 80)
+        d.rounded_rectangle([x0, BUTTON_Y0, x1, BUTTON_Y1], radius=5,
+                            fill=fill, outline=outline, width=1)
+        tw = textlen(d, label, font)
+        d.text((x0 + (BUTTON_W - tw) // 2, BUTTON_Y0 + 5), label,
+               font=font, fill=(235, 245, 255) if on else (185, 195, 210))
+
 # 单核设备上 FreeType 布局很慢（每次 textlength 数毫秒），且曲目信息每 2 秒才更新一次。
 # 缓存字符/字符串宽度与帧结果，使绝大多数帧只需查表 + 贴图。
 @lru_cache(maxsize=256)
@@ -73,7 +116,7 @@ def _marquee(img, d, x, y, text, font, max_w, color, t):
     img.paste(strip.crop((offset, 0, offset + max_w, strip.height)), (x, y))
 
 
-def _system_strip(img, d, W, H, stats, fonts):
+def _system_strip(img, d, W, H, stats, fonts, feedback=None):
     small = fonts.get("small")
     d.line([0, STRIP_Y, W, STRIP_Y], fill=(40, 40, 48), width=1)
     y = STRIP_Y + 3
@@ -99,10 +142,15 @@ def _system_strip(img, d, W, H, stats, fonts):
     x += textlen(d, "MEM", small) + 5
     d.text((x, y), f"{mem:.0f}%" if mem is not None else "--", font=small, fill=col)
 
-    if stats.get("err"):
-        tag = "OFFLINE"
+    if feedback and feedback[0]:
+        tag, color = feedback
+    elif stats.get("err"):
+        tag, color = "OFFLINE", (255, 90, 90)
+    else:
+        tag = None
+    if tag:
         d.text((W - textlen(d, tag, small) - 10, y), tag,
-               font=small, fill=(255, 90, 90))
+               font=small, fill=color)
 
 
 # 帧缓存：键包含所有决定画面的显示内容，绝大多数帧（10fps）直接命中。
@@ -110,7 +158,7 @@ _FRAME_CACHE = {}
 _FRAME_CACHE_MAX = 4
 
 
-def render(W, H, music, stats, fonts, cover, t):
+def render(W, H, music, stats, fonts, cover, t, control=None, show_buttons=True):
     title_font = fonts.get("music_title") or fonts["small"]
     artist_font = fonts.get("music_artist") or fonts["small"]
     small = fonts.get("music_small") or fonts["small"]
@@ -158,9 +206,21 @@ def render(W, H, music, stats, fonts, cover, t):
     marquee_offset = int((t * 22.0) % (int(title_w) + 40)) if title_w > max_w else None
     cover_key = id(cover) if cover is not None else None
 
+    playing = bool(music.get("playing"))
+    active, feedback = None, None
+    if show_buttons and control and control.get("action"):
+        age = t - (control.get("ts") or 0.0)
+        if 0 <= age < FEEDBACK_TTL:
+            active = control["action"]
+            ok = control.get("ok")
+            color = ((90, 220, 140) if ok else
+                     (255, 100, 100) if ok is False else (110, 200, 255))
+            feedback = (control.get("text") or "", color)
+
     key = (W, H, title, artist_line, state_line, cover_key, fw, time_str,
-           strip_key, marquee_offset, id(title_font), id(artist_font),
-           id(small), id(tiny))
+           strip_key, marquee_offset, playing, show_buttons, active,
+           feedback[0] if feedback else None,
+           id(title_font), id(artist_font), id(small), id(tiny))
     img = _FRAME_CACHE.get(key)
     if img is not None:
         return img
@@ -185,27 +245,31 @@ def render(W, H, music, stats, fonts, cover, t):
                 COVER_Y + COVER_SIZE // 2 - 8), tag, font=small, fill=(90, 90, 100))
 
     # ---- 曲目信息 ----
-    _marquee(img, d, TEXT_X, 8, title, title_font,
+    _marquee(img, d, TEXT_X, 6, title, title_font,
              max_w, (245, 245, 250), t)
 
-    d.text((TEXT_X, 42), _fit_text(artist_line, d, artist_font, max_w),
+    d.text((TEXT_X, 36), _fit_text(artist_line, d, artist_font, max_w),
            font=artist_font, fill=(175, 180, 190))
 
-    d.text((TEXT_X, 68), _fit_text(state_line, d, small, max_w),
+    d.text((TEXT_X, 56), _fit_text(state_line, d, small, max_w),
            font=small, fill=(110, 180, 220))
 
     # ---- 进度 ----
-    by0, by1 = 94, 102
+    by0, by1 = 76, 84
     d.rounded_rectangle([bx0, by0, bx1, by1], radius=4,
                         outline=(60, 60, 70), width=1)
     if fw > 2:
         d.rounded_rectangle([bx0, by0, bx0 + fw, by1], radius=4,
                             fill=(0, 200, 255))
 
-    d.text((TEXT_X, 108), time_str, font=tiny, fill=(150, 150, 160))
+    d.text((TEXT_X, 88), time_str, font=tiny, fill=(150, 150, 160))
+
+    # ---- 触摸控制按钮 ----
+    if show_buttons:
+        _draw_buttons(d, playing, active, fonts)
 
     # ---- 底部系统信息 ----
-    _system_strip(img, d, W, H, stats, fonts)
+    _system_strip(img, d, W, H, stats, fonts, feedback)
 
     if len(_FRAME_CACHE) >= _FRAME_CACHE_MAX:
         _FRAME_CACHE.clear()

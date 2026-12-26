@@ -13,13 +13,24 @@ import hashlib
 import json
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
 
 LX_DEFAULT_URL = "http://127.0.0.1:23330"
 LX_FIELDS = ("status,name,singer,albumName,duration,progress,playbackRate,"
-             "picUrl,lyricLineText")
+             "picUrl,lyricLineText,volume,mute")
+LX_STATUS_FIELDS = "status,volume,mute,name,duration,progress"
+LX_CONTROL_PATHS = {
+    "play": "/play",
+    "pause": "/pause",
+    "next": "/skip-next",
+    "prev": "/skip-prev",
+    "seek": "/seek",
+    "volume": "/volume",
+    "mute": "/mute",
+}
 
 try:
     import nowplaying_api as _np
@@ -179,11 +190,46 @@ def read_lx_music(base_url=LX_DEFAULT_URL, timeout=3.0):
         "duration": _to_float(data.get("duration")),
         "position": _to_float(data.get("progress")),
         "playback_rate": _to_float(data.get("playbackRate")),
+        "volume": _to_float(data.get("volume")),
+        "mute": bool(data["mute"]) if isinstance(data.get("mute"), bool) else None,
         "source": "lx-music",
         "app": "LX Music",
         "cover": _cover_from(art, mime, size, pic_url),
         "error": None,
     }
+
+
+def lx_status(base_url=LX_DEFAULT_URL, filter_fields=LX_STATUS_FIELDS,
+              timeout=2.0):
+    """读取 LX Music 开放 API 的原始状态字段；服务不可用时返回 None。"""
+    url = (base_url.rstrip("/") + "/status?filter="
+           + urllib.parse.quote(filter_fields))
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def lx_control(action, base_url=LX_DEFAULT_URL, params=None, timeout=2.0):
+    """调用 LX Music 开放 API 的播放器控制端点，返回 (ok, detail)。"""
+    path = LX_CONTROL_PATHS.get(action)
+    if path is None:
+        return False, f"不支持的 LX 控制动作: {action}"
+    query = urllib.parse.urlencode(params or {})
+    url = base_url.rstrip("/") + path + (("?" + query) if query else "")
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", "replace").strip()
+        return True, body or "OK"
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace").strip()
+        return False, body or f"HTTP {e.code}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
 
 
 def read_nowplaying_api(timeout=30.0):
@@ -236,6 +282,8 @@ def read_nowplaying_api(timeout=30.0):
         "duration": duration,
         "position": position,
         "playback_rate": rate,
+        "volume": None,
+        "mute": None,
         "source": "nowplaying-api",
         "app": None,
         "cover": _cover_from(art, mime, size),
@@ -245,7 +293,7 @@ def read_nowplaying_api(timeout=30.0):
 
 def read_music(source="auto", lx_url=LX_DEFAULT_URL, timeout=3.0,
                nowplaying_timeout=30.0):
-    """统一入口。source: auto / lx / nowplaying / none。"""
+    """统一入口。source: auto（默认，LX Music 优先）/ lx / nowplaying / none。"""
     if source == "none":
         return {"ok": False, "playing": False, "state": "stoped",
                 "source": "none", "cover": _empty_cover(), "error": None}

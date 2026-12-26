@@ -6,10 +6,10 @@ import argparse
 import sys
 import time
 
-from . import fbdev, imaging, rgb565
+from . import control, fbdev, imaging, rgb565, touch
 from .dashboard import render
 from .music import MusicPoller, music_url_from
-from .music_dash import COVER_SIZE, render as render_music
+from .music_dash import COVER_SIZE, hit_button, render as render_music
 from .status import Poller
 
 
@@ -28,6 +28,14 @@ def main():
     ap.add_argument("--music-interval", type=float, default=2.0,
                     help="音乐轮询间隔秒数（默认: 2.0）")
     ap.add_argument("--no-music", action="store_true", help="禁用音乐面板")
+    ap.add_argument("--control-url", default=None,
+                    help="播放控制端点（默认由 --url 推导为 /control）")
+    ap.add_argument("--control-token", default=None,
+                    help="播放控制令牌（对应 PC 端 --control-token）")
+    ap.add_argument("--touch-device", default=None,
+                    help="指定触摸输入设备，如 /dev/input/event2")
+    ap.add_argument("--no-control", action="store_true",
+                    help="禁用触摸控制按钮与触摸监听")
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--fps", type=float, default=10.0)
     ap.add_argument("--flip", default="h", choices=["none", "h", "v", "hv"])
@@ -51,8 +59,14 @@ def main():
     conv_name, conv = rgb565.get_converter()
     fb = fbdev.FB(geo, tile=True, vsync=False)
     music_url = args.music_url or music_url_from(args.url)
+    control_url = args.control_url or control.control_url_from(args.url)
+    show_control = not args.no_control
+    controller = control.Controller(control_url, token=args.control_token) if show_control else None
+    reader = touch.TouchReader(args.touch_device) if show_control else None
     print(f'[dash] fb {xs}x{ys}@{geo["bpp"]}bpp logical={W}x{H} '
           f'conv={conv_name} url={args.url} music={music_url} '
+          f'control={control_url if show_control else "off"} '
+          f'touch={reader.path if reader else "off"} '
           f'brightness={args.brightness} keepawake={args.keepawake} '
           f'keepawake_interval={args.keepawake_interval}', file=sys.stderr)
 
@@ -82,8 +96,20 @@ def main():
             t0 = time.perf_counter()
             stats = poller.snapshot()
             music, cover = (music_poller.snapshot() if music_poller else (None, None))
-            if music and music.get("playing"):
-                img = render_music(W, H, music, stats, fonts, cover, time.time())
+            # 暂停时同样显示音乐面板，方便点「播放」继续
+            music_view = bool(
+                music and (music.get("playing") or
+                           (music.get("title") and
+                            str(music.get("state") or "").lower() == "paused")))
+            ctrl_state = controller.snapshot() if controller else None
+            if reader and reader.available:
+                for x, y in reader.poll(0):
+                    hit = hit_button(x, y)
+                    if hit and controller:
+                        controller.send(hit[0], **hit[1])
+            if music_view:
+                img = render_music(W, H, music, stats, fonts, cover, time.time(),
+                                   control=ctrl_state, show_buttons=show_control)
             else:
                 img = render(W, H, stats, fonts)
             fb.show(conv(imaging.orient_transpose(img, args.flip)))
@@ -99,4 +125,8 @@ def main():
         poller.stop()
         if music_poller:
             music_poller.stop()
+        if reader:
+            reader.close()
+        if controller:
+            controller.stop()
         fb.close()
