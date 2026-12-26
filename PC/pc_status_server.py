@@ -4,9 +4,11 @@
 pc_status_server.py —— 电脑端：HTTP 暴露状态与当前播放信息，供词典笔轮询。
     /status      电池 + CPU/内存（原端点，保持不变）
     /music       当前播放曲目信息
-    /music/cover 封面图片二进制（封面先落盘到 PC 临时目录再提供）
+    /music/cover 封面图片二进制（按 Pen 上报的分辨率点对点缩放后提供）
+    /pen/config  GET 查询 / POST 上报 Pen 配置（如封面实际显示分辨率）
 
 支持 Windows / macOS；音乐读取零第三方依赖（nowplaying-api 仅可选回退）。
+封面缩放需要 Pillow（可选；缺失时仍返回原始高清封面）。
 
 用法（电脑上）:
     python pc_status_server.py
@@ -33,6 +35,11 @@ try:
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import music_source
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 SYSTEM = platform.system()
 
@@ -382,6 +389,11 @@ _music_lock = threading.Lock()
 _cover_dir = None
 _cover_file = None
 _cover_id = None
+_cover_scaled_file = None
+_cover_scaled_key = None
+_cover_lock = threading.Lock()
+_pen_config = {"cover_size": None}
+_pen_config_lock = threading.Lock()
 _music_config = {
     "source": "auto",
     "lx_url": music_source.LX_DEFAULT_URL,
@@ -390,9 +402,53 @@ _music_config = {
 }
 
 
+def _cover_square_scaled(src_path, size, dst_path):
+    """与 Pen 端 _square_cover 完全一致的算法：中心裁正方形 + LANCZOS 缩放。
+
+    成功后写入 dst_path 并返回 True；Pillow 缺失或图片损坏时返回 False。
+    """
+    if Image is None or not src_path or not os.path.exists(src_path):
+        return False
+    try:
+        with Image.open(src_path) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            side = min(w, h)
+            left, top = (w - side) // 2, (h - side) // 2
+            crop = im.crop((left, top, left + side, top + side))
+            out = crop.resize((size, size), Image.Resampling.LANCZOS)
+            tmp = dst_path + ".tmp"
+            out.save(tmp, format="PNG", optimize=True)
+            os.replace(tmp, dst_path)
+        return True
+    except Exception as e:
+        print(f"[cover] 缩放失败: {e}", file=sys.stderr)
+        return False
+
+
+def _refresh_scaled_cover():
+    """按当前 Pen 配置重建点对点封面；配置未就绪或封面不存在时跳过。"""
+    global _cover_scaled_file, _cover_scaled_key
+    with _pen_config_lock:
+        size = _pen_config.get("cover_size")
+    if not size:
+        return
+    with _cover_lock:
+        src, cid = _cover_file, _cover_id
+        key = (cid, size)
+        if key == _cover_scaled_key and _cover_scaled_file and os.path.exists(_cover_scaled_file):
+            return
+        dst = os.path.join(_cover_dir, f"cover_{size}.png")
+        if not _cover_square_scaled(src, size, dst):
+            return
+        _cover_scaled_file, _cover_scaled_key = dst, key
+        print(f"[cover] 已按 Pen 配置缩放封面 -> {size}x{size} ({os.path.getsize(dst)} B)",
+              file=sys.stderr)
+
+
 def _save_cover(cover):
-    """把封面写入 PC 临时目录；仅在封面内容变化时重写。"""
-    global _cover_file, _cover_id
+    """把封面写入 PC 临时目录；仅在封面内容变化时重写，并同步点对点缩放版。"""
+    global _cover_file, _cover_id, _cover_scaled_key
     if not cover.get("available") or not cover.get("data"):
         return
     cid = cover.get("id")
@@ -412,9 +468,41 @@ def _save_cover(cover):
                     os.remove(os.path.join(_cover_dir, "cover" + other))
                 except OSError:
                     pass
-        _cover_file, _cover_id = target, cid
+        with _cover_lock:
+            _cover_file, _cover_id = target, cid
+            _cover_scaled_key = None
     except Exception as e:
         print(f"[music] 封面保存失败: {e}", file=sys.stderr)
+    _refresh_scaled_cover()
+
+
+def update_pen_config(data):
+    """接收 Pen 上报的配置，返回当前配置快照。"""
+    global _pen_config
+    size = None
+    for key in ("cover_size", "cover_width", "cover_height"):
+        if key in data and data[key] is not None:
+            try:
+                size = int(data[key])
+            except (TypeError, ValueError):
+                continue
+            break
+    if size is not None:
+        size = max(1, min(1024, size))
+    with _pen_config_lock:
+        changed = _pen_config.get("cover_size") != size
+        if size is not None or "cover_size" in data:
+            _pen_config = {"cover_size": size}
+        snap = dict(_pen_config)
+    if changed:
+        with _cover_lock:
+            _cover_scaled_key = None
+        if size is None:
+            with _cover_lock:
+                _cover_scaled_file = None
+        else:
+            _refresh_scaled_cover()
+    return snap
 
 
 def _music_sampler():
@@ -437,6 +525,24 @@ def _music_sampler():
                 _music["ts"] = time.time()
 
 
+def _active_cover():
+    """返回当前应下发的封面路径、是否缩放版及缩放尺寸；必要时补建缩放版。"""
+    with _pen_config_lock:
+        size = _pen_config.get("cover_size")
+    with _cover_lock:
+        src, cid = _cover_file, _cover_id
+        scaled, key = _cover_scaled_file, _cover_scaled_key
+    if size:
+        if scaled and key == (cid, size) and os.path.exists(scaled):
+            return scaled, True, size
+        _refresh_scaled_cover()
+        with _cover_lock:
+            if _cover_scaled_file and _cover_scaled_key == (_cover_id, size) \
+                    and os.path.exists(_cover_scaled_file):
+                return _cover_scaled_file, True, size
+    return src, False, None
+
+
 def music_payload():
     with _music_lock:
         m = dict(_music)
@@ -444,6 +550,12 @@ def music_payload():
     cover.pop("data", None)  # 二进制走 /music/cover，不塞进 JSON
     if cover.get("available"):
         cover["url"] = "/music/cover"
+        path, scaled, size = _active_cover()
+        if path and os.path.exists(path):
+            cover["bytes"] = os.path.getsize(path)
+            cover["scaled"] = scaled
+            if scaled and size:
+                cover["width"] = cover["height"] = size
     m["cover"] = cover
     return m
 
@@ -467,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_cover(self):
-        path = _cover_file
+        path, _, _ = _active_cover()
         if not path or not os.path.exists(path):
             self.send_error(404)
             return
@@ -493,8 +605,28 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(music_payload())
         elif path == "/music/cover":
             self._send_cover()
+        elif path == "/pen/config":
+            with _pen_config_lock:
+                self._send_json(dict(_pen_config))
         else:
             self.send_error(404)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/pen/config":
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(min(length, 4096)).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("expected JSON object")
+        except Exception as e:
+            self.send_error(400, f"invalid config: {e}")
+            return
+        snap = update_pen_config(data)
+        print(f"[pen] 收到 Pen 配置: {snap}", file=sys.stderr)
+        self._send_json({"ok": True, **snap})
 
     def log_message(self, fmt, *args):
         pass
@@ -536,7 +668,10 @@ def main():
     print(f"  音乐: http://{args.host}:{args.port}/music "
           f"(source={args.music_source})", file=sys.stderr)
     print(f"  封面: http://{args.host}:{args.port}/music/cover "
-          f"-> {_cover_dir}", file=sys.stderr)
+          f"-> {_cover_dir} (Pillow: {'OK' if Image else '缺失，下发原图'})",
+          file=sys.stderr)
+    print(f"  Pen 配置: POST/GET http://{args.host}:{args.port}/pen/config",
+          file=sys.stderr)
     print(f"  词典笔: --url http://<本机局域网IP>:{args.port}/status",
           file=sys.stderr)
     try:

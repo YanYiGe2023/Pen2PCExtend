@@ -42,6 +42,7 @@ flowchart LR
 - 电脑端用 `ThreadingHTTPServer` 同时提供状态与音乐接口；电池 / CPU / 内存由独立采样线程每秒更新，音乐由另一线程按间隔轮询。
 - 词典笔端的状态轮询器（`status.Poller`）和音乐轮询器（`music.MusicPoller`）都运行在后台线程，主循环只读缓存快照，网络抖动不会阻塞渲染。
 - 封面数据不塞进 JSON：`/music` 只返回封面元信息，图片二进制走 `/music/cover`；设备端按封面 `id` 判断是否变化，仅在新歌时重新下载并缓存在内存中。
+- **封面点对点缩放**：Pen 连接成功后向 `POST /pen/config` 上报封面实际显示分辨率（`cover_size=126`）；PC 用与 Pen 端一致的算法（中心裁正方形 + LANCZOS）预先生成缩放版封面，`/music/cover` 直接下发，Pen 端渲染时直接贴图，省掉每帧缩放开销。PC 重启后 Pen 会在连接恢复时自动重报；Pillow 缺失或 Pen 未上报时回退原图。
 - 主循环按 `--fps` 限帧渲染，播放中走音乐面板，否则走三栏状态面板。
 
 ---
@@ -55,7 +56,7 @@ Pen2PCExtend/
 ├── pack.sh                    # Mac 端打包脚本：只打包词典笔端
 ├── deploy.sh                  # 词典笔端部署脚本：解压 + 启动
 ├── PC/                        # 电脑端
-│   ├── pc_status_server.py    # 主服务：/status、/music、/music/cover
+│   ├── pc_status_server.py    # 主服务：/status、/music、/music/cover、/pen/config
 │   ├── music_source.py        # 音乐读取逻辑（LX Music / nowplaying-api）
 │   └── mac_now_playing_test.py# 独立测试脚本，不接入主服务
 └── Pen/                       # 词典笔端
@@ -109,7 +110,17 @@ Pen2PCExtend/
 
 ### `GET /music/cover`
 
-返回封面图片二进制（`image/png` 或 `image/jpeg`），封面不可用时返回 404。服务端把封面按内容变化（ sha1 前 12 位）写入系统临时目录 `pen2pc_music/`，仅在内容变化时重写，再由该接口提供。
+返回封面图片二进制（`image/png` 或 `image/jpeg`），封面不可用时返回 404。服务端把封面按内容变化（ sha1 前 12 位）写入系统临时目录 `pen2pc_music/`，仅在内容变化时重写，再由该接口提供。若 Pen 已通过 `/pen/config` 上报封面分辨率且 Pillow 可用，则返回中心裁切 + LANCZOS 缩放后的点对点封面（PNG），`/music` 中 `cover.width`/`height`/`bytes`/`scaled` 也同步反映实际下发内容。
+
+### `GET /pen/config` / `POST /pen/config`
+
+Pen 上报自身配置，目前支持封面实际显示分辨率：
+
+```json
+{"cover_size": 126}
+```
+
+`POST` 返回 `{"ok": true, "cover_size": 126}`，`GET` 返回当前配置 `{"cover_size": 126}`（未上报时为 `null`）。配置变化或封面变化时 PC 自动重建缩放版；传 `{"cover_size": null}` 可恢复下发原图。
 
 ---
 
@@ -133,6 +144,7 @@ Pen2PCExtend/
 - **屏幕方向**：`imaging.orient_transpose()` 对图像做转置以适配词典笔竖屏（默认 `--flip h`），截屏工具 `fbshot.py` 用逆变换还原为正常阅读方向。
 - **上屏**：`fbdev.FB.show()` 通过 `mmap` 写入 `/dev/fb0`，把一帧平铺到多页显存，并用 `FBIOPAN_DISPLAY` 切换显示页。
 - **字体**：`imaging.find_font_files()` 递归搜索 `Pen/fonts/` 与应用根目录，优先使用本地字体，其次系统候选字体，最后回退 Pillow 默认字体；选中字体只打印一次到 stderr。
+- **渲染缓存**：中文字体的 FreeType 布局开销大，`music_dash._fit_text()` 缓存字符/字符串宽度避免逐字重复测量，`_scroll_strip()` 预渲染滚动标题条；`render()` 按所有显示内容（曲目、封面、进度条像素宽、时间、底部显示字符、滚动偏移）做键缓存整帧（最多 4 帧），绝大多数帧直接命中，仅在内容真正变化时重绘。
 - **截屏工具**：`fbshot.py` 用 65536 项查找表把小端 RGB565 解码为 RGB，取双缓冲中的第一帧，默认存到 `/data/screenshots/`。
 
 ---

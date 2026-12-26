@@ -9,7 +9,7 @@ import time
 from .. import fbdev, imaging, rgb565
 from ..dashboard import render
 from ..music import MusicPoller, music_url_from
-from ..music_dash import render as render_music
+from ..music_dash import COVER_SIZE, render as render_music
 from ..status import Poller
 
 
@@ -68,7 +68,8 @@ def main():
     poller.start()
     music_poller = None
     if not args.no_music:
-        music_poller = MusicPoller(music_url, interval=args.music_interval)
+        music_poller = MusicPoller(music_url, interval=args.music_interval,
+                                   cover_size=COVER_SIZE)
         music_poller.start()
 
     # 启动时先保活一次，避免渲染首帧前系统息屏
