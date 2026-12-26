@@ -70,10 +70,22 @@ bash pack.sh
 把 `pen2pc_pen.tar.gz` 和 `deploy.sh` 放到词典笔的同一目录，然后执行：
 
 ```bash
-sh deploy.sh --url http://192.168.0.107:8765/status
+sh deploy.sh --url http://192.168.0.116:8765/status
 ```
 
-脚本会停止旧进程、解压覆盖、后台启动面板，并写入日志 `pc_status_dash.log` 与 PID 文件 `.pc_status_dash.pid`。只解压不启动可加 `--no-start`。
+脚本会停止旧进程、解压覆盖、后台启动面板，并写入日志 `pc_status_dash.log`、PID 文件 `.pc_status_dash.pid` 和上次使用的 URL `.pc_status_dash.url`。不带子命令时默认执行 `deploy`，兼容旧用法。
+
+`deploy.sh` 同时是部署 / 启动 / 停止工具：
+
+```bash
+sh deploy.sh deploy --url http://192.168.0.116:8765/status  # 停止 → 解压 → 启动（默认）
+sh deploy.sh install                                         # 只停止并解压，不启动
+sh deploy.sh start                                           # 只启动（未指定 --url 时沿用上次记录）
+sh deploy.sh stop                                            # 只停止
+sh deploy.sh restart --fps 5                                 # 停止并重启，不解压
+sh deploy.sh status                                          # 查看运行状态
+sh deploy.sh help                                            # 完整帮助
+```
 
 > `deploy.sh` 保持 POSIX `sh` 兼容，请用 `sh deploy.sh` 执行。
 
@@ -113,7 +125,7 @@ sh deploy.sh --url http://192.168.0.107:8765/status
 `deploy.sh` 的部署选项（`--url`、`--python`、`--app-dir`、`--no-start`）需写在应用参数之前，其余参数原样透传给 `pc_status_dash.py`。例如：
 
 ```bash
-sh deploy.sh --url http://192.168.0.107:8765/status --fps 10 --brightness 50% --music-interval 2
+sh deploy.sh --url http://192.168.0.116:8765/status --fps 10 --brightness 50% --music-interval 2
 ```
 
 **亮度策略 `--brightness`**

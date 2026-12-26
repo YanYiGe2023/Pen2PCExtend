@@ -6,11 +6,11 @@ import argparse
 import sys
 import time
 
-from .. import fbdev, imaging, rgb565
-from ..dashboard import render
-from ..music import MusicPoller, music_url_from
-from ..music_dash import COVER_SIZE, render as render_music
-from ..status import Poller
+from . import fbdev, imaging, rgb565
+from .dashboard import render
+from .music import MusicPoller, music_url_from
+from .music_dash import COVER_SIZE, render as render_music
+from .status import Poller
 
 
 def _brightness_arg(text):

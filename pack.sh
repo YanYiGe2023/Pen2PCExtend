@@ -11,8 +11,8 @@ if [ ! -f "Pen/pc_status_dash.py" ]; then
     exit 1
 fi
 
-if [ ! -d "Pen/penfb" ]; then
-    echo "❌ 找不到 Pen/penfb/ 目录"
+if [ ! -d "Pen/penapp" ]; then
+    echo "❌ 找不到 Pen/penapp/ 目录"
     exit 1
 fi
 

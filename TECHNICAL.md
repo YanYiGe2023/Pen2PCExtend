@@ -64,15 +64,15 @@ Pen2PCExtend/
     ├── fbshot.py              # 截屏工具：/dev/fb0 → PNG
     ├── fonts/                 # 自定义字体（递归自动搜索）
     │   └── Aa复古小猫画报集.ttf
-    └── penfb/                 # 核心包
+    └── penapp/                # 词典笔端应用包
+        ├── main.py            # 主循环与命令行参数
         ├── fbdev.py           # framebuffer 访问、防熄屏、亮度策略
         ├── rgb565.py          # RGB565 转换后端自动择优
         ├── imaging.py         # Pillow 工具、字体搜索与文本测量
         ├── dashboard.py       # 三栏状态面板渲染
         ├── status.py          # /status 后台轮询
         ├── music.py           # /music 与封面后台轮询、封面内存缓存
-        ├── music_dash.py      # 音乐面板渲染
-        └── apps/status_dash.py# 主循环与命令行参数
+        └── music_dash.py      # 音乐面板渲染
 ```
 
 ---
@@ -152,7 +152,7 @@ Pen 上报自身配置，目前支持封面实际显示分辨率：
 ## 打包与部署实现
 
 - **`pack.sh`**（Mac）只打包 `Pen/` 目录到 `pen2pc_pen.tar.gz`，排除 `__pycache__`、`*.pyc`、`.DS_Store`、`__MACOSX`、`._*`、`*.tar.gz`，并设置 `COPYFILE_DISABLE=1` 避免 macOS 的 AppleDouble 元数据。`PC/pc_status_server.py` 不打入此包，需单独放到电脑端运行。
-- **`deploy.sh`**（词典笔）保持 POSIX `sh` 兼容。它只解析开头的部署选项（`--url`、`--python`、`--app-dir`、`--no-start`），其余参数原样透传给 `pc_status_dash.py`。流程为：按 PID 文件停止旧进程并用 `pkill` 兜底 → 解压覆盖 → `nohup` 后台启动 → 写 PID 与日志。默认 Python 为 `/opt/bin/python3`，应用目录为脚本所在目录。
+- **`deploy.sh`**（词典笔）保持 POSIX `sh` 兼容，是部署 / 启动 / 停止工具。首参为子命令（`deploy`、`install`、`start`、`stop`、`restart`、`status`、`help`），缺省为 `deploy`（兼容旧写法 `sh deploy.sh --url ...`）。它只解析开头的部署选项（`--url`、`--python`、`--app-dir`、`--no-start`），其余参数原样透传给 `pc_status_dash.py`；`--url` 会记录到 `.pc_status_dash.url`，`start`/`restart` 未指定时沿用上次地址。进程查询先从 `.pc_status_dash.pid` 读 PID 并用 `kill -0` 校验，失效时用 `ps` 兜底；停止时先 SIGTERM 再 SIGKILL，并用 `pkill` 清理残留。`deploy` 流程为：停止旧进程 → 解压覆盖 → `nohup` 后台启动 → 写 PID、URL 与日志。默认 Python 为 `/opt/bin/python3`，应用目录为脚本所在目录。
 
 ---
 
