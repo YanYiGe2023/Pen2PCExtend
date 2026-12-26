@@ -67,13 +67,14 @@ Pen2PCExtend/
 ├── PC/                        # 电脑端
 │   ├── pc_status_server.py    # 主服务：/status、/music、/music/cover、/pen/config、/control
 │   ├── music_source.py        # 音乐读取（默认 LX Music 优先；nowplaying-api 回退）
-│   ├── control_source.py      # 默认系统媒体控制，LX Music 仅显式启用
+│   ├── control_source.py      # 默认 LX Music 优先，失败回退系统媒体控制
 │   └── mac_now_playing_test.py# 独立测试脚本，不接入主服务
 └── Pen/                       # 词典笔端
     ├── pc_status_dash.py      # 启动入口
     ├── fbshot.py              # 截屏工具：/dev/fb0 → PNG
     ├── fonts/                 # 自定义字体（递归自动搜索）
     │   └── Aa复古小猫画报集.ttf
+    ├── icons/                 # 触摸按钮单色图标（LA PNG）
     └── penapp/                # 词典笔端应用包
         ├── main.py            # 主循环与命令行参数
         ├── fbdev.py           # framebuffer 访问、防熄屏、亮度策略
@@ -168,7 +169,7 @@ Pen 上报自身配置，目前支持封面实际显示分辨率：
 
 封面下载按 URL 缓存（最多 4 张），避免每次轮询重复下载同一张图。
 
-词典笔端的播放进度使用**设备本地接收时间**推进：`music_dash.render()` 用 `local_ts`（数据到达设备的本地时间）加上 `t - local_ts` 与播放速率的乘积，避免双机时钟不同步造成进度跳变。
+词典笔端的播放进度使用**设备本地接收时间**推进：`music_dash.render()` 仅在 `playing` 为真且 `playback_rate > 0` 时，用 `local_ts`（数据到达设备的本地时间）加上 `t - local_ts` 与播放速率的乘积，避免双机时钟不同步造成进度跳变；暂停时冻结进度条（LX Music 暂停后 `playbackRate` 仍可能为 1，故必须同时看 `playing`）。点击触摸按钮后 `Controller` 的 `on_done` 回调会触发 `MusicPoller.wake()` 立即重拉 `/music`，不必等下一个轮询周期。
 
 ---
 
@@ -188,7 +189,7 @@ Pen 上报自身配置，目前支持封面实际显示分辨率：
 参考 `PenTouchDemo/touch_demo.py` 与 `touch_reader.py` 在 axs15231 / axs_ts 上的实测结论，词典笔端加入了可点击的播放控制条：
 
 - **输入读取**（`touch.py`）：从 `/proc/bus/input/devices` 按设备名评分找出 `axs_ts` 对应的 `/dev/input/eventN`，以 `O_RDONLY | O_NONBLOCK` 只读打开；arm32 的 `struct input_event` 为 16 字节 `<IIHHi`。主循环用 `select` 轮询（与帧率同频，无独立读设备线程），解析 `ABS_MT_POSITION_X(53)` / `Y(54)`，以 `BTN_TOUCH(330)` 与 `ABS_MT_TRACKING_ID(57)` 判定按下/抬起；每次按下只在 `EV_SYNC` 时产出一次 click，拖动不会重复触发。若设备节点打不开，只打印警告并继续显示面板。
-- **坐标与布局**（`music_dash.py`）：默认 `--flip h` 时触摸坐标与逻辑横屏 560×170 为 1:1。按钮条位于 `x=146..546, y=106..132`，5 个按钮宽 76、间距 5，对应 `prev` / `toggle` / `next` / `volume_down` / `volume_up`（音量 `step=5`）；`toggle` 在播放中显示「暂停」、暂停时显示「播放」。主面板内容上移以腾出按钮条，底部 BAT/CPU/MEM 系统条保持不变。
+- **坐标与布局**（`music_dash.py`、`imaging.load_icon`）：默认 `--flip h` 时触摸坐标与逻辑横屏 560×170 为 1:1。按钮条位于 `x=146..546, y=106..132`，5 个按钮宽 76、间距 5，对应 `prev` / `toggle` / `next` / `volume_down` / `volume_up`（音量 `step=5`）。图标资源放在 `Pen/icons/`（`backward.fill.png`、`playpause.fill.png`、`forward.fill.png`、`speaker.1.fill.png`、`speaker.3.fill.png`），为 255 白色 + alpha 蒙版的 LA PNG；`load_icon` 按高度 20px 等比 LANCZOS 缩放并按普通/高亮两态染成指定颜色，`_button_tile` 把底框与图标预合成为 76×27 的 RGB 小图并缓存（lru_cache），每帧只做 5 次 paste，不调用 FreeType 绘制按钮文字。主面板内容上移以腾出按钮条，底部 BAT/CPU/MEM 系统条保持不变。
 - **指令发送**（`control.py`）：`Controller` 用单后台工作线程 + 有界队列（最多 8 条，满时丢弃最旧）串行 `POST /control`，不阻塞渲染；URL 由 `--url` 推导为 `/control`，可用 `--control-url` / `--control-token` 覆盖。点击后按钮高亮约 1.5 秒，系统条右下角显示 `OK` / `ERR` / `…`，帧缓存键包含高亮动作与反馈文本，状态变化才重绘。
 - **面板切换**：有曲目且状态为 `playing` 或 `paused` 时显示带按钮的音乐面板（暂停时可直接点「播放」继续），`stoped` 或无曲目时仍回退三栏状态面板；`--no-control` 可同时关闭触摸监听与按钮。
 

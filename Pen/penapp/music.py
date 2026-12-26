@@ -100,6 +100,7 @@ class MusicPoller(threading.Thread):
         self.timeout = timeout
         self.cover_timeout = cover_timeout
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._lock = threading.Lock()
         self.state = empty_state()
         self._cover = None
@@ -148,7 +149,12 @@ class MusicPoller(threading.Thread):
                 self._config_reported = False  # PC 重启后重新上报配置
                 with self._lock:
                     self.state["error"] = f"{type(e).__name__}: {e}"
-            self._stop.wait(self.interval)
+            self._wake.wait(self.interval)
+            self._wake.clear()
+
+    def wake(self):
+        """立即触发一次轮询（控制指令生效后调用，尽快同步暂停/切歌状态）。"""
+        self._wake.set()
 
     def _load_cover(self, cid):
         try:

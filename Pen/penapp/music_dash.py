@@ -7,7 +7,7 @@ from functools import lru_cache
 from PIL import Image, ImageDraw
 
 from .dashboard import battery_color, gauge_color
-from .imaging import textlen
+from .imaging import load_icon, textlen
 
 COVER_SIZE = 126
 COVER_X = 8
@@ -21,12 +21,13 @@ BUTTON_Y0, BUTTON_Y1 = 106, 132
 BUTTON_X0, BUTTON_W, BUTTON_GAP = TEXT_X, 76, 5
 BUTTON_STEP = 5
 BUTTONS = (
-    ("prev", "上曲"),
-    ("toggle", "暂停"),
-    ("next", "下曲"),
-    ("volume_down", "音-"),
-    ("volume_up", "音+"),
+    ("prev", "backward.fill.png"),
+    ("toggle", "playpause.fill.png"),
+    ("next", "forward.fill.png"),
+    ("volume_down", "speaker.1.fill.png"),
+    ("volume_up", "speaker.3.fill.png"),
 )
+ICON_HEIGHT = 20
 FEEDBACK_TTL = 1.5
 
 
@@ -43,21 +44,26 @@ def hit_button(x, y):
     return None
 
 
-def _draw_buttons(d, playing, active, fonts):
-    font = fonts.get("music_small") or fonts["small"]
-    for i, (action, label) in enumerate(BUTTONS):
+@lru_cache(maxsize=16)
+def _button_tile(action, icon_name, on):
+    """预合成单个按钮（底框 + 图标），渲染时只需直接贴图。"""
+    w, h = BUTTON_W, BUTTON_Y1 - BUTTON_Y0 + 1
+    tile = Image.new("RGB", (w, h), (32, 92, 130) if on else (22, 26, 36))
+    d = ImageDraw.Draw(tile)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=5,
+                        outline=(90, 210, 255) if on else (58, 66, 80), width=1)
+    icon = load_icon(icon_name, (130, 235, 255) if on else (190, 200, 215),
+                     ICON_HEIGHT)
+    if icon is not None:
+        tile.paste(icon, ((w - icon.width) // 2, (h - icon.height) // 2), icon)
+    return tile
+
+
+def _draw_buttons(img, active):
+    for i, (action, icon_name) in enumerate(BUTTONS):
         x0 = BUTTON_X0 + i * (BUTTON_W + BUTTON_GAP)
-        x1 = x0 + BUTTON_W
-        if action == "toggle":
-            label = "暂停" if playing else "播放"
-        on = action == active
-        fill = (32, 92, 130) if on else (22, 26, 36)
-        outline = (90, 210, 255) if on else (58, 66, 80)
-        d.rounded_rectangle([x0, BUTTON_Y0, x1, BUTTON_Y1], radius=5,
-                            fill=fill, outline=outline, width=1)
-        tw = textlen(d, label, font)
-        d.text((x0 + (BUTTON_W - tw) // 2, BUTTON_Y0 + 5), label,
-               font=font, fill=(235, 245, 255) if on else (185, 195, 210))
+        img.paste(_button_tile(action, icon_name, action == active),
+                  (x0, BUTTON_Y0))
 
 # 单核设备上 FreeType 布局很慢（每次 textlength 数毫秒），且曲目信息每 2 秒才更新一次。
 # 缓存字符/字符串宽度与帧结果，使绝大多数帧只需查表 + 贴图。
@@ -173,9 +179,11 @@ def render(W, H, music, stats, fonts, cover, t, control=None, show_buttons=True)
     # 进度
     pos = music.get("position")
     rate = music.get("playback_rate")
-    # 设备时钟可能与电脑不同步，优先用收到数据时的本地时间推进进度
+    # 设备时钟可能与电脑不同步，优先用收到数据时的本地时间推进进度；
+    # 暂停时冻结（LX Music 暂停后 playbackRate 仍可能为 1，必须同时看 playing）
     ts = music.get("local_ts") or music.get("ts")
-    if pos is not None and rate and ts:
+    playing = bool(music.get("playing"))
+    if playing and pos is not None and rate and rate > 0 and ts:
         pos = pos + max(0.0, t - ts) * rate
     dur = music.get("duration")
     if dur is not None and pos is not None:
@@ -206,7 +214,6 @@ def render(W, H, music, stats, fonts, cover, t, control=None, show_buttons=True)
     marquee_offset = int((t * 22.0) % (int(title_w) + 40)) if title_w > max_w else None
     cover_key = id(cover) if cover is not None else None
 
-    playing = bool(music.get("playing"))
     active, feedback = None, None
     if show_buttons and control and control.get("action"):
         age = t - (control.get("ts") or 0.0)
@@ -218,7 +225,7 @@ def render(W, H, music, stats, fonts, cover, t, control=None, show_buttons=True)
             feedback = (control.get("text") or "", color)
 
     key = (W, H, title, artist_line, state_line, cover_key, fw, time_str,
-           strip_key, marquee_offset, playing, show_buttons, active,
+           strip_key, marquee_offset, show_buttons, active,
            feedback[0] if feedback else None,
            id(title_font), id(artist_font), id(small), id(tiny))
     img = _FRAME_CACHE.get(key)
@@ -266,7 +273,7 @@ def render(W, H, music, stats, fonts, cover, t, control=None, show_buttons=True)
 
     # ---- 触摸控制按钮 ----
     if show_buttons:
-        _draw_buttons(d, playing, active, fonts)
+        _draw_buttons(img, active)
 
     # ---- 底部系统信息 ----
     _system_strip(img, d, W, H, stats, fonts, feedback)

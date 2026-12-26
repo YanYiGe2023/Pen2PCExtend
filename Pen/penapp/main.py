@@ -61,7 +61,10 @@ def main():
     music_url = args.music_url or music_url_from(args.url)
     control_url = args.control_url or control.control_url_from(args.url)
     show_control = not args.no_control
-    controller = control.Controller(control_url, token=args.control_token) if show_control else None
+    controller = (control.Controller(
+        control_url, token=args.control_token,
+        on_done=lambda: music_poller.wake() if music_poller else None)
+        if show_control else None)
     reader = touch.TouchReader(args.touch_device) if show_control else None
     print(f'[dash] fb {xs}x{ys}@{geo["bpp"]}bpp logical={W}x{H} '
           f'conv={conv_name} url={args.url} music={music_url} '
